@@ -127,12 +127,24 @@ sub worker {
 
 	radiusd::radlog(L_DBG, "oauth2 worker ($realm): fetching discovery document");
 
-	my $r = $ua->get("${discovery_uri}/.well-known/openid-configuration");
-	unless ($r->is_success) {
-		radiusd::radlog(L_ERR, "oauth2 worker ($realm): discovery failed: ${\$r->status_line}");
-		die "discovery ($realm): ${\$r->status_line}";	# no cond_signal so we deadlock!
+	# A failed discovery fetch used to die() here, and as the original comment
+	# noted, without a cond_signal that deadlocks every authentication until
+	# freeradius is restarted by hand. Retry with the same quadratic backoff the
+	# main loop below uses instead, so a transient outage recovers on its own.
+	our $discovery;
+	my $discovery_pacing = 1;
+	while ($running) {
+		my $r = $ua->get("${discovery_uri}/.well-known/openid-configuration");
+		if ($r->is_success) {
+			$discovery = decode_json $r->decoded_content;
+			last;
+		}
+		my $sleep = $discovery_pacing ** 2;
+		radiusd::radlog(L_ERR, "oauth2 worker ($realm): discovery failed: ${\$r->status_line}, retrying in $sleep seconds");
+		sleep($sleep);
+		$discovery_pacing++ if ($discovery_pacing < 10);
 	}
-	our $discovery = decode_json $r->decoded_content;
+	return unless (defined($discovery));
 
 	my $pacing = 0;
 	while (1) {
